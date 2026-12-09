@@ -30,6 +30,7 @@ enum Slot {
     Toggle,
     Shoot,
     Ask,
+    Answer,
 }
 
 struct App {
@@ -211,11 +212,7 @@ impl App {
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(format!("{label}:"));
-            let b = match slot {
-                Slot::Toggle => &mut self.cfg.toggle_bind,
-                Slot::Shoot => &mut self.cfg.shoot_bind,
-                Slot::Ask => &mut self.cfg.ai_bind,
-            };
+            let b = bind_mut(&mut self.cfg, slot);
             let listening = self.listening == Some(slot);
             let text = if listening { "Press any key or mouse button... (Esc cancels)".to_string() } else { b.label() };
             if ui.button(text).clicked() {
@@ -255,11 +252,7 @@ impl App {
             }
             if down(vk) {
                 let b = Binding { vk: vk as u32, ctrl, shift, alt, win, swallow: false };
-                let target = match slot {
-                    Slot::Toggle => &mut self.cfg.toggle_bind,
-                    Slot::Shoot => &mut self.cfg.shoot_bind,
-                    Slot::Ask => &mut self.cfg.ai_bind,
-                };
+                let target = bind_mut(&mut self.cfg, slot);
                 let keep_swallow = target.swallow;
                 *target = Binding { swallow: keep_swallow, ..b };
                 self.listening = None;
@@ -362,6 +355,23 @@ impl App {
                     ui.label("Max lines:");
                     changed |= ui.add(egui::DragValue::new(&mut self.cfg.ai_max_lines).range(2..=30)).changed();
                 });
+                changed |= ui.checkbox(&mut self.cfg.ai_keep_answer, "Keep the answer on screen until I hide it").changed();
+                self.binding_row(ui, "Show / hide answer", Slot::Answer);
+                ui.label(RichText::new("With 'keep' on, a new answer replaces the old one; this hotkey hides it and brings the last one back.").weak());
+                ui.label(RichText::new("Look").strong());
+                changed |= ui.checkbox(&mut self.cfg.ai_text_only, "Text only (no background box)").changed();
+                ui.horizontal(|ui| {
+                    ui.label("Text colour:");
+                    changed |= ui.color_edit_button_srgb(&mut self.cfg.ai_fg).changed();
+                    if self.cfg.ai_text_only {
+                        changed |= ui.checkbox(&mut self.cfg.ai_text_shadow, "Shadow (easier to read)").changed();
+                    } else {
+                        ui.label("Background:");
+                        changed |= ui.color_edit_button_srgb(&mut self.cfg.ai_bg).changed();
+                    }
+                    ui.label("Size:");
+                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.ai_font_size).range(8..=60)).changed();
+                });
                 changed |= ui.checkbox(&mut self.cfg.ai_click_copies, "Click the answer to copy the full text").changed();
                 changed |= ui.checkbox(&mut self.cfg.ai_copy_answer, "Copy every answer to the clipboard automatically").changed();
                 ui.label(RichText::new("Right-click the answer to dismiss it.").weak());
@@ -445,6 +455,15 @@ impl eframe::App for App {
             Tab::Windows => self.windows_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
+    }
+}
+
+fn bind_mut(cfg: &mut Config, slot: Slot) -> &mut Binding {
+    match slot {
+        Slot::Toggle => &mut cfg.toggle_bind,
+        Slot::Shoot => &mut cfg.shoot_bind,
+        Slot::Ask => &mut cfg.ai_bind,
+        Slot::Answer => &mut cfg.answer_bind,
     }
 }
 

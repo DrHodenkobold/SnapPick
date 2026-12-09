@@ -148,6 +148,15 @@ pub struct Config {
     pub ai_max_lines: u32,
     pub ai_click_copies: bool,
     pub ai_copy_answer: bool,
+    /// Keep the answer on screen until the show/hide hotkey is pressed.
+    pub ai_keep_answer: bool,
+    pub answer_bind: Binding,
+    /// Draw just the text, with no background box.
+    pub ai_text_only: bool,
+    pub ai_text_shadow: bool,
+    pub ai_fg: [u8; 3],
+    pub ai_bg: [u8; 3],
+    pub ai_font_size: u32,
     pub toggle_bind: Binding,
     pub shoot_bind: Binding,
     pub floating_button: bool,
@@ -181,6 +190,13 @@ impl Default for Config {
             ai_max_lines: 8,
             ai_click_copies: true,
             ai_copy_answer: false,
+            ai_keep_answer: false,
+            answer_bind: Binding::key(0x7B), // F12
+            ai_text_only: false,
+            ai_text_shadow: true,
+            ai_fg: [255, 255, 255],
+            ai_bg: [32, 34, 38],
+            ai_font_size: 15,
             toggle_bind: Binding::key(0x78), // F9
             shoot_bind: Binding::key(0x79),  // F10
             floating_button: true,

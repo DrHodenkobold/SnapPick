@@ -6,7 +6,7 @@
 use crate::ai;
 use crate::capture::{self, WinInfo};
 use crate::config::{log, ButtonStyle, Config};
-use crate::input::{self, WM_ASK, WM_SHOOT, WM_TOGGLE};
+use crate::input::{self, WM_ANSWER_TOGGLE, WM_ASK, WM_SHOOT, WM_TOGGLE};
 use crate::watchdog;
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -34,6 +34,7 @@ const ID_TOGGLE: usize = 2;
 const ID_SHOOT: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_ASK: usize = 5;
+const ID_ANSWER: usize = 6;
 
 const TIMER_HOUSEKEEPING: usize = 1;
 const TIMER_TOAST: usize = 3;
@@ -70,6 +71,8 @@ struct State {
     toast: HWND,
     flash: HWND,
     answer: HWND,
+    /// Layered twin of `answer` used for the text-only (no background) look.
+    answer_txt: HWND,
     answer_font: HFONT,
     answer_text: String,
     /// Untruncated answer, used when the notification is clicked to copy it.
@@ -102,6 +105,7 @@ pub fn run(restarted: bool, background: bool) {
         register(hinst, w!("SnapPickButton"), Some(button_proc), Some(CreateSolidBrush(COLORREF(0x00_30_30_30))));
         register(hinst, w!("SnapPickToast"), Some(toast_proc), Some(CreateSolidBrush(COLORREF(0x00_26_22_20))));
         register(hinst, w!("SnapPickAnswer"), Some(answer_proc), Some(CreateSolidBrush(COLORREF(0x00_26_22_20))));
+        register(hinst, w!("SnapPickAnswerText"), Some(answer_proc), None);
         register(hinst, w!("SnapPickFlash"), Some(flash_proc), Some(CreateSolidBrush(COLORREF(0x00_FF_FF_FF))));
 
         // Plain top-level (never shown) so it receives the TaskbarCreated broadcast.
@@ -130,6 +134,10 @@ pub fn run(restarted: bool, background: bool) {
             tool, w!("SnapPickAnswer"), w!("SnapPickAnswer"), WS_POPUP,
             0, 0, 10, 10, None, None, hinst, None,
         ).expect("answer window");
+        let answer_txt = CreateWindowExW(
+            tool | WS_EX_LAYERED, w!("SnapPickAnswerText"), w!("SnapPickAnswerText"), WS_POPUP,
+            0, 0, 10, 10, None, None, hinst, None,
+        ).expect("answer text window");
         let font = CreateFontW(
             -scale(15), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
             CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"),
@@ -143,6 +151,7 @@ pub fn run(restarted: bool, background: bool) {
             s.toast = toast;
             s.flash = flash;
             s.answer = answer;
+            s.answer_txt = answer_txt;
             s.answer_font = font;
             s.taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             s.cfg = cfg;
@@ -194,10 +203,11 @@ fn reload_config() {
 
 fn apply_config() {
     let (cfg, core) = with(|s| (s.cfg.clone(), s.core));
-    input::set_bindings(&cfg.toggle_bind, &cfg.shoot_bind, &cfg.ai_bind);
+    let binds = [cfg.toggle_bind, cfg.shoot_bind, cfg.ai_bind, cfg.answer_bind];
+    input::set_bindings(&binds);
     if cfg.safe_mode {
         input::stop_hook();
-        input::register_hotkeys(core, &cfg.toggle_bind, &cfg.shoot_bind, &cfg.ai_bind);
+        input::register_hotkeys(core, &binds);
     } else {
         input::unregister_hotkeys(core);
         input::start_hook(core);
@@ -320,6 +330,7 @@ unsafe fn show_tray_menu(core: HWND) {
     );
     let _ = AppendMenuW(menu, MF_STRING, ID_SHOOT, &HSTRING::from("Take screenshot now"));
     let _ = AppendMenuW(menu, MF_STRING, ID_ASK, &HSTRING::from("Screenshot + ask Claude"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_ANSWER, &HSTRING::from("Show / hide last answer"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, &HSTRING::from("Quit SnapPick"));
     let mut pt = POINT::default();
@@ -362,6 +373,7 @@ unsafe fn core_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 ID_TOGGLE => toggle_button(),
                 ID_SHOOT => shoot(),
                 ID_ASK => ask(),
+                ID_ANSWER => toggle_answer(),
                 ID_QUIT => quit(),
                 _ => {}
             }
@@ -371,6 +383,7 @@ unsafe fn core_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             match wp.0 {
                 1 => toggle_button(),
                 3 => ask(),
+                4 => toggle_answer(),
                 _ => shoot(),
             }
             LRESULT(0)
@@ -378,6 +391,7 @@ unsafe fn core_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_TOGGLE => { toggle_button(); LRESULT(0) }
         WM_SHOOT => { shoot(); LRESULT(0) }
         WM_ASK => { ask(); LRESULT(0) }
+        WM_ANSWER_TOGGLE => { toggle_answer(); LRESULT(0) }
         WM_ANSWER => { show_answer(); LRESULT(0) }
         WM_RELOAD => { reload_config(); LRESULT(0) }
         WM_FEEDBACK => { show_feedback(); LRESULT(0) }
@@ -745,9 +759,40 @@ fn post_answer(text: String, ok: bool) {
     }
 }
 
+fn rgb(c: [u8; 3]) -> COLORREF {
+    COLORREF(c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16)
+}
+
+unsafe fn hide_answer() {
+    let (a, t) = with(|s| (s.answer, s.answer_txt));
+    for h in [a, t] {
+        let _ = KillTimer(h, TIMER_ANSWER);
+        let _ = ShowWindow(h, SW_HIDE);
+    }
+}
+
+unsafe fn answer_visible() -> bool {
+    let (a, t) = with(|s| (s.answer, s.answer_txt));
+    IsWindowVisible(a).as_bool() || IsWindowVisible(t).as_bool()
+}
+
+/// Hotkey: hide the answer if it's showing, otherwise bring the last one back (and keep it up).
+unsafe fn toggle_answer() {
+    if answer_visible() {
+        hide_answer();
+        return;
+    }
+    let last = with(|s| s.answer_full.clone());
+    if last.is_empty() {
+        post_feedback("No answer yet", false, None);
+        return;
+    }
+    present(last, true);
+}
+
 unsafe fn show_answer() {
     let Some((text, ok)) = ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    let (cfg, toast, answer, font) = with(|s| (s.cfg.clone(), s.toast, s.answer, s.answer_font));
+    let (cfg, toast) = with(|s| (s.cfg.clone(), s.toast));
     let _ = KillTimer(toast, TIMER_TOAST);
     let _ = ShowWindow(toast, SW_HIDE); // drop the "Asking Claude..." toast
 
@@ -760,51 +805,146 @@ unsafe fn show_answer() {
     if cfg.sound {
         let _ = MessageBeep(MB_ICONASTERISK);
     }
+    present(text, cfg.ai_keep_answer);
+}
 
-    let (width, pad) = (scale(440), scale(16));
-    let dc = GetDC(answer);
+unsafe fn text_height(dc: HDC, text: &str, width: i32) -> i32 {
+    let mut w: Vec<u16> = text.encode_utf16().collect();
+    let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
+    DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    r.bottom
+}
+
+/// Lay out and show an answer, replacing whatever is currently on screen. With `keep` there is no
+/// auto-hide timer: it stays until dismissed or toggled away.
+unsafe fn present(text: String, keep: bool) {
+    let (cfg, answer, answer_txt) = with(|s| (s.cfg.clone(), s.answer, s.answer_txt));
+    let text_only = cfg.ai_text_only;
+    let (host, other) = if text_only { (answer_txt, answer) } else { (answer, answer_txt) };
+
+    // Fresh font so size/quality changes in settings apply to the next answer.
+    // Text-only is rendered into an alpha bitmap, so it needs grayscale (not ClearType) smoothing.
+    let quality = if text_only { ANTIALIASED_QUALITY.0 } else { CLEARTYPE_QUALITY.0 } as u32;
+    let font = CreateFontW(
+        -scale(cfg.ai_font_size.clamp(8, 60) as i32), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, quality, 0, w!("Segoe UI"),
+    );
+    with(|s| {
+        if !s.answer_font.is_invalid() {
+            let _ = DeleteObject(s.answer_font);
+        }
+        s.answer_font = font;
+    });
+
+    let (width, pad) = (scale(440), if text_only { scale(6) } else { scale(16) });
+    let dc = GetDC(host);
     let old = SelectObject(dc, font);
     let mut tm = TEXTMETRICW::default();
     let _ = GetTextMetricsW(dc, &mut tm);
-    let mut calc = RECT { left: 0, top: 0, right: width - 2 * pad, bottom: 0 };
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    DrawTextW(dc, &mut wide, &mut calc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    SelectObject(dc, old);
-    ReleaseDC(answer, dc);
-
+    let inner_w = width - 2 * pad;
+    let full_h = text_height(dc, &text, inner_w);
     let max_h = tm.tmHeight * cfg.ai_max_lines.clamp(2, 30) as i32;
-    let height = calc.bottom.min(max_h).max(tm.tmHeight) + 2 * pad;
+    let height = full_h.min(max_h).max(tm.tmHeight) + 2 * pad;
 
     // GDI won't put an ellipsis on a clipped multi-line block, so cut the text to fit ourselves.
     let mut shown = text.clone();
-    if calc.bottom > max_h {
+    if full_h > max_h {
         let chars: Vec<char> = text.chars().collect();
         let (mut lo, mut hi) = (0usize, chars.len());
-        let dc = GetDC(answer);
-        let old = SelectObject(dc, font);
         while lo < hi {
             let mid = (lo + hi + 1) / 2;
-            let cand: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
-            let mut w: Vec<u16> = cand.encode_utf16().collect();
-            let mut r = RECT { left: 0, top: 0, right: width - 2 * pad, bottom: 0 };
-            DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-            if r.bottom <= max_h { lo = mid } else { hi = mid - 1 }
+            let cand = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+            if text_height(dc, &cand, inner_w) <= max_h { lo = mid } else { hi = mid - 1 }
         }
-        SelectObject(dc, old);
-        ReleaseDC(answer, dc);
         shown = chars[..lo].iter().collect::<String>().trim_end().to_string() + "…";
     }
+    SelectObject(dc, old);
+    ReleaseDC(host, dc);
+
     with(|s| {
-        s.answer_text = shown;
+        s.answer_text = shown.clone();
         s.answer_full = text;
     });
 
+    let _ = KillTimer(other, TIMER_ANSWER);
+    let _ = ShowWindow(other, SW_HIDE);
     let mut wa = RECT::default();
     let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    SetWindowRgn(answer, CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(16), scale(16)), true);
-    let _ = SetWindowPos(answer, HWND_TOPMOST, wa.right - width - scale(20), wa.bottom - height - scale(20), width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    let _ = InvalidateRect(answer, None, true);
-    SetTimer(answer, TIMER_ANSWER, cfg.ai_toast_secs.clamp(2, 120) * 1000, None);
+    let (x, y) = (wa.right - width - scale(20), wa.bottom - height - scale(20));
+
+    if text_only {
+        let _ = SetWindowPos(host, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        render_text_only(host, &shown, (x, y), (width, height), pad, font, cfg.ai_fg, cfg.ai_text_shadow);
+    } else {
+        SetWindowRgn(host, CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(16), scale(16)), true);
+        let _ = SetWindowPos(host, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(host, None, true);
+    }
+    let _ = KillTimer(host, TIMER_ANSWER);
+    if !keep {
+        SetTimer(host, TIMER_ANSWER, cfg.ai_toast_secs.clamp(2, 120) * 1000, None);
+    }
+}
+
+/// Paint text with no background: draw white-on-black into a 32-bit bitmap, then turn the
+/// coverage into per-pixel alpha so the desktop shows through everywhere except the glyphs.
+unsafe fn render_text_only(
+    hwnd: HWND, text: &str, pos: (i32, i32), size: (i32, i32), pad: i32, font: HFONT, fg: [u8; 3], shadow: bool,
+) {
+    let (w, h) = size;
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(screen);
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let Ok(bmp) = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0) else {
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        return;
+    };
+    let old_bmp = SelectObject(mem, bmp);
+    let old_font = SelectObject(mem, font);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, COLORREF(0x00FF_FFFF));
+    let mut r = RECT { left: pad, top: pad, right: w - pad, bottom: h - pad };
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(mem, &mut wide, &mut r, DT_WORDBREAK | DT_NOPREFIX);
+
+    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+    let cover: Vec<u32> = px.iter().map(|p| p & 0xFF).collect(); // white text => any channel is coverage
+    let (fr, fgc, fb) = (fg[0] as u32, fg[1] as u32, fg[2] as u32);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            let a = cover[i];
+            // Soft dark shadow, offset down-right, only where the glyph itself doesn't cover.
+            let sa = if shadow && x >= 2 && y >= 2 { cover[((y - 2) * w + (x - 2)) as usize] * 170 / 255 } else { 0 };
+            let sh = sa * (255 - a) / 255;
+            let alpha = a + sh;
+            // Premultiplied colour: text colour weighted by glyph coverage; shadow adds only alpha (black).
+            px[i] = alpha << 24 | (fr * a / 255) << 16 | (fgc * a / 255) << 8 | (fb * a / 255);
+        }
+    }
+
+    let (dst, sz, src) = (POINT { x: pos.0, y: pos.1 }, SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let _ = UpdateLayeredWindow(hwnd, screen, Some(&dst), Some(&sz), mem, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+
+    SelectObject(mem, old_font);
+    SelectObject(mem, old_bmp);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
 }
 
 unsafe extern "system" fn answer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -817,27 +957,33 @@ unsafe extern "system" fn answer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 unsafe fn answer_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            // Only the boxed look paints here; the text-only window is updated via UpdateLayeredWindow.
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            let (text, font) = with(|s| (s.answer_text.clone(), s.answer_font));
+            let (text, font, cfg) = with(|s| (s.answer_text.clone(), s.answer_font, s.cfg.clone()));
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
+            let bg = CreateSolidBrush(rgb(cfg.ai_bg));
+            FillRect(dc, &client, bg);
+            let _ = DeleteObject(bg);
             let pad = scale(16);
             let mut r = RECT { left: pad, top: pad, right: client.right - pad, bottom: client.bottom - pad };
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00_FF_FF_FF));
+            SetTextColor(dc, rgb(cfg.ai_fg));
             let old = SelectObject(dc, font);
             let mut wide: Vec<u16> = text.encode_utf16().collect();
-            DrawTextW(dc, &mut wide, &mut r, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(dc, &mut wide, &mut r, DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(dc, old);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (copy, text) = with(|s| (s.cfg.ai_click_copies, s.answer_full.clone()));
-            let _ = KillTimer(hwnd, TIMER_ANSWER);
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let (copy, keep, text) = with(|s| (s.cfg.ai_click_copies, s.cfg.ai_keep_answer, s.answer_full.clone()));
+            if !keep {
+                hide_answer(); // a pinned answer stays up after a click; right-click or the hotkey hides it
+            }
             if copy {
                 std::thread::spawn(move || {
                     copy_text(&text);
@@ -847,13 +993,11 @@ unsafe fn answer_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let _ = KillTimer(hwnd, TIMER_ANSWER);
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            hide_answer();
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_ANSWER => {
-            let _ = KillTimer(hwnd, TIMER_ANSWER);
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            hide_answer();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

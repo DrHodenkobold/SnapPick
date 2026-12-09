@@ -11,18 +11,19 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WM_TOGGLE: u32 = WM_APP + 3;
 pub const WM_SHOOT: u32 = WM_APP + 2;
 pub const WM_ASK: u32 = WM_APP + 5;
+pub const WM_ANSWER_TOGGLE: u32 = WM_APP + 7;
 
-/// Index 0 = toggle button, 1 = direct shot, 2 = shot + ask Claude. Read lock-free by the hook callbacks.
-static BINDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Index 0 = toggle button, 1 = direct shot, 2 = shot + ask Claude, 3 = show/hide answer. Read lock-free by the hook callbacks.
+static BINDS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static HELD: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static SWALLOWED: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static CORE_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
-pub fn set_bindings(toggle: &Binding, shoot: &Binding, ask: &Binding) {
-    BINDS[0].store(toggle.pack(), Relaxed);
-    BINDS[1].store(shoot.pack(), Relaxed);
-    BINDS[2].store(ask.pack(), Relaxed);
+pub fn set_bindings(b: &[Binding; 4]) {
+    for (slot, bind) in BINDS.iter().zip(b) {
+        slot.store(bind.pack(), Relaxed);
+    }
 }
 
 fn bit_get(set: &[AtomicU64; 4], vk: u32) -> bool {
@@ -67,7 +68,7 @@ fn handle(vk: u32, down: bool) -> bool {
         // A held key auto-repeats; fire once per physical press.
         if !bit_get(&HELD, vk) {
             bit_set(&HELD, vk, true);
-            let msg = match i { 0 => WM_TOGGLE, 1 => WM_SHOOT, _ => WM_ASK };
+            let msg = match i { 0 => WM_TOGGLE, 1 => WM_SHOOT, 2 => WM_ASK, _ => WM_ANSWER_TOGGLE };
             unsafe {
                 let _ = PostMessageW(HWND(CORE_HWND.load(Relaxed) as *mut _), msg, WPARAM(0), LPARAM(0));
             }
@@ -157,12 +158,12 @@ pub fn stop_hook() {
 }
 
 /// Safe mode: register keyboard hotkeys on the core window. Mouse buttons are ignored.
-pub fn register_hotkeys(core: HWND, toggle: &Binding, shoot: &Binding, ask: &Binding) {
+pub fn register_hotkeys(core: HWND, binds: &[Binding; 4]) {
     unsafe {
-        for id in 1..=3 {
+        for id in 1..=4 {
             let _ = UnregisterHotKey(core, id);
         }
-        for (id, b) in [(1, toggle), (2, shoot), (3, ask)] {
+        for (id, b) in (1..).zip(binds.iter()) {
             if !b.is_bound() || b.vk <= 6 {
                 continue;
             }
@@ -178,7 +179,7 @@ pub fn register_hotkeys(core: HWND, toggle: &Binding, shoot: &Binding, ask: &Bin
 
 pub fn unregister_hotkeys(core: HWND) {
     unsafe {
-        for id in 1..=3 {
+        for id in 1..=4 {
             let _ = UnregisterHotKey(core, id);
         }
     }
