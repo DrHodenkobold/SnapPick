@@ -45,6 +45,8 @@ struct App {
     key_input: String,
     key_saved: bool,
     key_msg: String,
+    /// Result of looking for the claude CLI; refreshed on start, on edit and on "Re-check".
+    cli_found: Option<std::path::PathBuf>,
 }
 
 pub fn run() {
@@ -100,6 +102,7 @@ impl App {
             key_input: String::new(),
             key_saved: secret::has_api_key(),
             key_msg: String::new(),
+            cli_found: crate::ai::find_claude(&Config::load().ai_cli_path),
         }
     }
 
@@ -332,9 +335,25 @@ impl App {
                     }
                     AiBackend::ClaudeCli => {
                         ui.label(RichText::new("Uses the `claude` command with your Claude subscription (no key). Install Claude Code first. Answers take longer, roughly 5-15 s.").weak());
+                        match &self.cli_found {
+                            Some(p) => { ui.colored_label(Color32::from_rgb(80, 190, 110), format!("Found: {}", p.display())); }
+                            None => { ui.colored_label(Color32::from_rgb(230, 90, 90), "Claude Code CLI not found. Install Claude Code, or pick claude.exe below. Ask Claude won't work until it's found."); }
+                        }
+                        ui.label(RichText::new("You also need to be signed in: run `claude auth login` once in a terminal.").weak());
                         ui.horizontal(|ui| {
                             ui.label("claude path (optional):");
-                            changed |= ui.text_edit_singleline(&mut self.cfg.ai_cli_path).lost_focus();
+                            let edited = ui.text_edit_singleline(&mut self.cfg.ai_cli_path).lost_focus();
+                            let mut picked = false;
+                            if ui.button("Browse...").clicked() {
+                                if let Some(f) = rfd::FileDialog::new().add_filter("claude", &["exe", "cmd"]).pick_file() {
+                                    self.cfg.ai_cli_path = f.to_string_lossy().into_owned();
+                                    picked = true;
+                                }
+                            }
+                            if ui.button("Re-check").clicked() || edited || picked {
+                                self.cli_found = crate::ai::find_claude(&self.cfg.ai_cli_path);
+                            }
+                            changed |= edited || picked;
                         });
                         ui.horizontal(|ui| {
                             ui.label("Model alias (optional):");

@@ -88,6 +88,57 @@ fn ask_api(cfg: &Config, jpeg: &[u8]) -> Result<String, String> {
     }
 }
 
+/// Locate the Claude Code CLI: the configured path, then PATH, the usual install spots, and the
+/// copy bundled with the Claude desktop app (its folder name changes with every app update).
+pub fn find_claude(custom: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let custom = custom.trim();
+    if !custom.is_empty() {
+        let p = PathBuf::from(custom);
+        return p.is_file().then_some(p);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["claude.exe", "claude.cmd"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let mut fixed = Vec::new();
+    if let Some(h) = var("USERPROFILE") {
+        fixed.push(h.join(".local").join("bin").join("claude.exe"));
+        fixed.push(h.join(".claude").join("local").join("claude.exe"));
+    }
+    if let Some(a) = var("APPDATA") {
+        fixed.push(a.join("npm").join("claude.cmd"));
+    }
+    if let Some(p) = fixed.into_iter().find(|p| p.is_file()) {
+        return Some(p);
+    }
+    // Claude desktop app: %LOCALAPPDATA%\Claude-Data\<id>\claude-code\<version>\<hash>\claude.exe
+    let data = var("LOCALAPPDATA")?.join("Claude-Data");
+    let version_key = |name: &str| -> Vec<u32> { name.split('.').filter_map(|p| p.parse().ok()).collect() };
+    let mut best: Option<(Vec<u32>, PathBuf)> = None;
+    for id in std::fs::read_dir(&data).ok()?.flatten() {
+        let Ok(versions) = std::fs::read_dir(id.path().join("claude-code")) else { continue };
+        for ver in versions.flatten() {
+            let key = version_key(&ver.file_name().to_string_lossy());
+            let Ok(hashes) = std::fs::read_dir(ver.path()) else { continue };
+            for h in hashes.flatten() {
+                let exe = h.path().join("claude.exe");
+                if exe.is_file() && best.as_ref().map_or(true, |(k, _)| key > *k) {
+                    best = Some((key.clone(), exe));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn ask_cli(cfg: &Config, jpeg: &[u8]) -> Result<String, String> {
     let dir = std::env::temp_dir().join("SnapPick");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -109,33 +160,24 @@ fn run_cli(cfg: &Config, dir: &std::path::Path, image: &std::path::Path) -> Resu
         cfg.ai_prompt.replace(['\r', '\n'], " "),
         image.display()
     );
-    let candidates: Vec<String> = if cfg.ai_cli_path.trim().is_empty() {
-        vec!["claude".into(), "claude.cmd".into()]
-    } else {
-        vec![cfg.ai_cli_path.trim().to_string()]
-    };
-    let mut child = None;
-    for exe in &candidates {
-        let mut cmd = Command::new(exe);
-        cmd.current_dir(dir)
-            .args(["-p", &prompt, "--allowedTools", "Read", "--output-format", "text"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        if !cfg.ai_cli_model.trim().is_empty() {
-            cmd.args(["--model", cfg.ai_cli_model.trim()]);
+    let exe = find_claude(&cfg.ai_cli_path).ok_or_else(|| {
+        if cfg.ai_cli_path.trim().is_empty() {
+            "Claude Code CLI not found - install Claude Code or pick claude.exe in Settings".to_string()
+        } else {
+            format!("claude not found at {}", cfg.ai_cli_path.trim())
         }
-        match cmd.spawn() {
-            Ok(c) => {
-                child = Some(c);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("Could not start claude: {e}")),
-        }
+    })?;
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(dir)
+        .args(["-p", &prompt, "--allowedTools", "Read", "--output-format", "text"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    if !cfg.ai_cli_model.trim().is_empty() {
+        cmd.args(["--model", cfg.ai_cli_model.trim()]);
     }
-    let mut child = child.ok_or("Claude Code CLI not found - install it or set its path in Settings")?;
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start claude: {e}"))?;
 
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
@@ -166,7 +208,13 @@ fn run_cli(cfg: &Config, dir: &std::path::Path, image: &std::path::Path) -> Resu
     if status.success() && !stdout.trim().is_empty() {
         Ok(stdout.trim().to_string())
     } else {
-        let why = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim();
-        Err(format!("Claude Code failed: {}", why.chars().take(160).collect::<String>()))
+        // Claude Code prints some errors (e.g. "login expired") on stdout rather than stderr.
+        let why = stderr
+            .lines()
+            .chain(stdout.lines())
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no output")
+            .trim();
+        Err(format!("Claude Code failed: {}", why.chars().take(200).collect::<String>()))
     }
 }
