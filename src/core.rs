@@ -42,6 +42,7 @@ const TIMER_TOAST: usize = 3;
 const TIMER_FLASH: usize = 4;
 const TIMER_ANSWER: usize = 5;
 const TIMER_RAISE: usize = 6;
+const TIMER_FOLLOW: usize = 7;
 
 /// Core window handle, readable from any thread (the capture thread posts feedback to it).
 static CORE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -64,6 +65,9 @@ struct Feedback {
 }
 static FEEDBACK: Mutex<Option<Feedback>> = Mutex::new(None);
 static ANSWER: Mutex<Option<(String, bool)>> = Mutex::new(None);
+/// Most recent real application window that had focus (so a click on SnapPick itself or the
+/// tray menu still knows what you were working in).
+static LAST_FG: Mutex<Option<WinInfo>> = Mutex::new(None);
 
 #[derive(Default)]
 struct State {
@@ -208,6 +212,13 @@ fn apply_config() {
     } else {
         input::unregister_hotkeys(core);
         input::start_hook(core);
+    }
+    unsafe {
+        if cfg.follow_active {
+            SetTimer(core, TIMER_FOLLOW, 300, None);
+        } else {
+            let _ = KillTimer(core, TIMER_FOLLOW);
+        }
     }
     set_autostart(cfg.autostart);
     watchdog::sync(&cfg);
@@ -394,6 +405,12 @@ unsafe fn core_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_FEEDBACK => { show_feedback(); LRESULT(0) }
         WM_TIMER if wp.0 == TIMER_HOUSEKEEPING => { housekeeping(); LRESULT(0) }
         WM_TIMER if wp.0 == TIMER_RAISE => { raise_overlays(); LRESULT(0) }
+        WM_TIMER if wp.0 == TIMER_FOLLOW => {
+            if let Some(w) = capture::foreground_window() {
+                *LAST_FG.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
+            }
+            LRESULT(0)
+        }
         WM_ENDSESSION => {
             if wp.0 != 0 { ExitProcess(0) }
             LRESULT(0)
@@ -654,8 +671,36 @@ unsafe extern "system" fn flash_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 
 // ---------------------------------------------------------------- screenshot pipeline
 
+/// With "follow active window" on, retarget `cfg` (and the saved selection) to whatever is active now.
+fn follow_target(cfg: &mut Config) -> Result<(), String> {
+    if !cfg.follow_active {
+        return Ok(());
+    }
+    let fresh = capture::foreground_window();
+    if let Some(w) = &fresh {
+        *LAST_FG.lock().unwrap_or_else(|e| e.into_inner()) = Some(w.clone());
+    }
+    let w = fresh
+        .or_else(|| LAST_FG.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .ok_or("No active window to capture")?;
+    let t = crate::config::Target { hwnd: w.hwnd, title: w.title, exe: w.exe };
+    if cfg.target.as_ref() != Some(&t) {
+        cfg.target = Some(t.clone());
+        // Persist it so the picker shows it as the selected window.
+        let mut saved = Config::load();
+        saved.target = Some(t.clone());
+        saved.save();
+        with(|s| s.cfg.target = Some(t));
+    }
+    Ok(())
+}
+
 fn shoot() {
-    let cfg = with(|s| s.cfg.clone());
+    let mut cfg = with(|s| s.cfg.clone());
+    if let Err(e) = follow_target(&mut cfg) {
+        post_feedback(&e, false, None);
+        return;
+    }
     std::thread::spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(|| do_shoot(&cfg)))
             .unwrap_or_else(|_| Err("Internal error while capturing".into()));
@@ -742,6 +787,11 @@ fn ask() {
     let cfg = with(|s| s.cfg.clone());
     if !cfg.ai_enabled {
         post_feedback("Ask Claude is off - turn it on in Settings", false, None);
+        return;
+    }
+    let mut cfg = cfg;
+    if let Err(e) = follow_target(&mut cfg) {
+        post_feedback(&e, false, None);
         return;
     }
     if ASKING.swap(true, Ordering::SeqCst) {

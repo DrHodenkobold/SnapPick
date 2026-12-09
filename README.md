@@ -5,6 +5,7 @@ A small Windows tool for taking a screenshot of **one app window** and putting i
 ## Features
 
 - **Window picker** with live thumbnails, like Discord's stream picker.
+- **Follow the active window** (optional): each screenshot captures whichever window you're using at that moment and makes it the selected one.
 - **Captures only the selected window**, even if other windows cover it. The result goes to the clipboard and can also be saved as a PNG.
 - **Floating camera button** (dark or white style) that you show or hide with a hotkey. Drag it to move it, right-click to hide it.
 - **Two hotkeys**: one toggles the button, one takes the screenshot directly. You can bind any keyboard key or mouse button, and choose whether the key is blocked from reaching other apps.

@@ -161,6 +161,8 @@ pub struct Config {
     pub ai_markdown: bool,
     pub toggle_bind: Binding,
     pub shoot_bind: Binding,
+    /// Capture whichever window is active when the screenshot is taken, and make it the selected one.
+    pub follow_active: bool,
     pub floating_button: bool,
     pub picker_button: bool,
     pub watchdog: bool,
@@ -202,6 +204,7 @@ impl Default for Config {
             ai_markdown: true,
             toggle_bind: Binding::key(0x78), // F9
             shoot_bind: Binding::key(0x79),  // F10
+            follow_active: false,
             floating_button: true,
             picker_button: true,
             watchdog: true,

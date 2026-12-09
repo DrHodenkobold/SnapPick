@@ -159,3 +159,18 @@ pub fn capture(hwnd: isize) -> Result<RgbaImage, String> {
         Ok(img)
     }
 }
+
+/// The window the user is currently working in (never SnapPick's own, never the taskbar/desktop).
+pub fn foreground_window() -> Option<WinInfo> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(fg, GA_ROOTOWNER);
+        let hwnd = (if root.is_invalid() { fg } else { root }).0 as isize;
+        list_windows()
+            .into_iter()
+            .find(|w| w.hwnd == hwnd && !w.exe.eq_ignore_ascii_case("snappick.exe"))
+    }
+}

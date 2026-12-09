@@ -45,6 +45,7 @@ struct App {
     key_input: String,
     key_saved: bool,
     key_msg: String,
+    last_poll: std::time::Instant,
     /// Result of looking for the claude CLI; refreshed on start, on edit and on "Re-check".
     cli_found: Option<std::path::PathBuf>,
 }
@@ -102,6 +103,7 @@ impl App {
             key_input: String::new(),
             key_saved: secret::has_api_key(),
             key_msg: String::new(),
+            last_poll: std::time::Instant::now(),
             cli_found: crate::ai::find_claude(&Config::load().ai_cli_path),
         }
     }
@@ -275,6 +277,11 @@ impl App {
             if self.cfg.safe_mode {
                 ui.colored_label(Color32::from_rgb(230, 160, 40), "Safe mode: keyboard keys only, and keys cannot be blocked from other apps.");
             }
+            ui.add_space(10.0);
+
+            ui.heading("Which window");
+            changed |= ui.checkbox(&mut self.cfg.follow_active, "Always capture the active window (follows what you're using)").changed();
+            ui.label(RichText::new("Each screenshot takes whichever window has focus right then and makes it the selected one. The picker is then only needed to pick a window by hand when this is off.").weak());
             ui.add_space(10.0);
 
             ui.heading("Screenshot button");
@@ -457,6 +464,15 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.drain(ctx);
+        // The core retargets the selection itself in "follow active window" mode; pick that up.
+        if self.last_poll.elapsed() > std::time::Duration::from_millis(700) {
+            self.last_poll = std::time::Instant::now();
+            let t = Config::load().target;
+            if t != self.cfg.target {
+                self.cfg.target = t;
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(700));
         self.poll_listen(ctx);
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
@@ -471,6 +487,7 @@ impl eframe::App for App {
                         notify_core(WM_ASK);
                     }
                     let sel = match &self.cfg.target {
+                        Some(t) if self.cfg.follow_active => format!("Following active window - last: {}", t.title),
                         Some(t) => format!("Selected: {}", t.title),
                         None => "No window selected".into(),
                     };
