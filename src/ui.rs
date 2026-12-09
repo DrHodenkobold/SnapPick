@@ -2,9 +2,10 @@
 //! affects the hotkeys, tray or watchdog in the core. It edits config.json and pings the core.
 
 use crate::capture::{self, WinInfo};
-use crate::config::{Binding, ButtonStyle, Config, Target, Theme};
+use crate::config::{AiBackend, Binding, ButtonStyle, Config, Target, Theme};
 use crate::core::WM_RELOAD;
-use crate::input::WM_SHOOT;
+use crate::input::{WM_ASK, WM_SHOOT};
+use crate::secret;
 use eframe::egui::{self, Color32, RichText, TextureHandle};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
@@ -28,6 +29,7 @@ enum Tab {
 enum Slot {
     Toggle,
     Shoot,
+    Ask,
 }
 
 struct App {
@@ -39,6 +41,9 @@ struct App {
     filter: String,
     listening: Option<Slot>,
     applied_theme: Option<Theme>,
+    key_input: String,
+    key_saved: bool,
+    key_msg: String,
 }
 
 pub fn run() {
@@ -91,6 +96,9 @@ impl App {
             filter: String::new(),
             listening: None,
             applied_theme: None,
+            key_input: String::new(),
+            key_saved: secret::has_api_key(),
+            key_msg: String::new(),
         }
     }
 
@@ -203,7 +211,11 @@ impl App {
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(format!("{label}:"));
-            let b = if slot == Slot::Toggle { &mut self.cfg.toggle_bind } else { &mut self.cfg.shoot_bind };
+            let b = match slot {
+                Slot::Toggle => &mut self.cfg.toggle_bind,
+                Slot::Shoot => &mut self.cfg.shoot_bind,
+                Slot::Ask => &mut self.cfg.ai_bind,
+            };
             let listening = self.listening == Some(slot);
             let text = if listening { "Press any key or mouse button... (Esc cancels)".to_string() } else { b.label() };
             if ui.button(text).clicked() {
@@ -243,7 +255,11 @@ impl App {
             }
             if down(vk) {
                 let b = Binding { vk: vk as u32, ctrl, shift, alt, win, swallow: false };
-                let target = if slot == Slot::Toggle { &mut self.cfg.toggle_bind } else { &mut self.cfg.shoot_bind };
+                let target = match slot {
+                    Slot::Toggle => &mut self.cfg.toggle_bind,
+                    Slot::Shoot => &mut self.cfg.shoot_bind,
+                    Slot::Ask => &mut self.cfg.ai_bind,
+                };
                 let keep_swallow = target.swallow;
                 *target = Binding { swallow: keep_swallow, ..b };
                 self.listening = None;
@@ -274,6 +290,82 @@ impl App {
                     changed |= ui.selectable_value(&mut self.cfg.button_style, s, n).changed();
                 }
             });
+            ui.add_space(10.0);
+
+            ui.heading("Ask Claude");
+            ui.label(RichText::new("Sends a screenshot of the selected window to Claude and shows the answer in the corner. Off by default; nothing leaves your PC unless you use the Ask hotkey or button.").weak());
+            changed |= ui.checkbox(&mut self.cfg.ai_enabled, "Enable Ask Claude").changed();
+            if self.cfg.ai_enabled {
+                self.binding_row(ui, "Screenshot + ask Claude", Slot::Ask);
+                ui.label(RichText::new("Also: Ctrl+click the floating button, the tray menu, or the button in this window.").weak());
+                ui.horizontal(|ui| {
+                    ui.label("Backend:");
+                    changed |= ui.selectable_value(&mut self.cfg.ai_backend, AiBackend::Api, "Anthropic API key").changed();
+                    changed |= ui.selectable_value(&mut self.cfg.ai_backend, AiBackend::ClaudeCli, "Claude Code CLI (no key)").changed();
+                });
+                match self.cfg.ai_backend {
+                    AiBackend::Api => {
+                        ui.horizontal(|ui| {
+                            ui.label("API key:");
+                            ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text(if self.key_saved { "saved in Windows Credential Manager" } else { "sk-ant-..." }));
+                            if ui.button("Save").clicked() && !self.key_input.trim().is_empty() {
+                                match secret::set_api_key(&self.key_input) {
+                                    Ok(()) => { self.key_saved = true; self.key_msg = "Key saved".into(); }
+                                    Err(e) => self.key_msg = format!("Could not save key: {e}"),
+                                }
+                                self.key_input.clear();
+                            }
+                            if ui.add_enabled(self.key_saved, egui::Button::new("Remove")).clicked() {
+                                secret::delete_api_key();
+                                self.key_saved = false;
+                                self.key_msg = "Key removed".into();
+                            }
+                        });
+                        if !self.key_msg.is_empty() {
+                            ui.label(RichText::new(&self.key_msg).weak());
+                        }
+                        ui.label(RichText::new("Get a key at console.anthropic.com. It runs on prepaid credits, so you can add a small amount (for example $5) and requests stop when it's used up.").weak());
+                        ui.horizontal(|ui| {
+                            ui.label("Model:");
+                            egui::ComboBox::from_id_salt("model")
+                                .selected_text(self.cfg.ai_model.clone())
+                                .show_ui(ui, |ui| {
+                                    for m in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] {
+                                        changed |= ui.selectable_value(&mut self.cfg.ai_model, m.to_string(), m).changed();
+                                    }
+                                });
+                            changed |= ui.text_edit_singleline(&mut self.cfg.ai_model).lost_focus();
+                        });
+                    }
+                    AiBackend::ClaudeCli => {
+                        ui.label(RichText::new("Uses the `claude` command with your Claude subscription (no key). Install Claude Code first. Answers take longer, roughly 5-15 s.").weak());
+                        ui.horizontal(|ui| {
+                            ui.label("claude path (optional):");
+                            changed |= ui.text_edit_singleline(&mut self.cfg.ai_cli_path).lost_focus();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Model alias (optional):");
+                            changed |= ui.text_edit_singleline(&mut self.cfg.ai_cli_model).lost_focus();
+                        });
+                    }
+                }
+                ui.label("Prompt:");
+                changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.ai_prompt).desired_rows(3).desired_width(f32::INFINITY)).lost_focus();
+                ui.horizontal(|ui| {
+                    ui.label("Max answer length (tokens):");
+                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.ai_max_tokens).range(50..=4000)).changed();
+                });
+                ui.label(RichText::new("Answer notification").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Show for (seconds):");
+                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.ai_toast_secs).range(2..=120)).changed();
+                    ui.label("Max lines:");
+                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.ai_max_lines).range(2..=30)).changed();
+                });
+                changed |= ui.checkbox(&mut self.cfg.ai_click_copies, "Click the answer to copy the full text").changed();
+                changed |= ui.checkbox(&mut self.cfg.ai_copy_answer, "Copy every answer to the clipboard automatically").changed();
+                ui.label(RichText::new("Right-click the answer to dismiss it.").weak());
+            }
             ui.add_space(10.0);
 
             ui.heading("Feedback");
@@ -337,6 +429,9 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.cfg.picker_button && ui.button("Screenshot").clicked() {
                         notify_core(WM_SHOOT);
+                    }
+                    if self.cfg.picker_button && self.cfg.ai_enabled && ui.button("Ask Claude").clicked() {
+                        notify_core(WM_ASK);
                     }
                     let sel = match &self.cfg.target {
                         Some(t) => format!("Selected: {}", t.title),

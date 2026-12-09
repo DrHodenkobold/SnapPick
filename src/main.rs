@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 
+mod ai;
 mod capture;
 mod config;
 mod core;
 mod input;
+mod secret;
 mod ui;
 mod watchdog;
 

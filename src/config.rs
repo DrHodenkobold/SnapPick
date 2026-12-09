@@ -115,6 +115,15 @@ pub enum Theme {
     Light,
 }
 
+/// Where "ask Claude" screenshots are sent.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+pub enum AiBackend {
+    /// Anthropic API with a key stored in Windows Credential Manager.
+    Api,
+    /// The Claude Code CLI (`claude -p`), which uses the user's Claude subscription login.
+    ClaudeCli,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 pub enum ButtonStyle {
     Dark,
@@ -125,6 +134,20 @@ pub enum ButtonStyle {
 #[serde(default)]
 pub struct Config {
     pub button_style: ButtonStyle,
+    /// Off by default: nothing is ever sent anywhere until this is switched on.
+    pub ai_enabled: bool,
+    pub ai_backend: AiBackend,
+    pub ai_model: String,
+    pub ai_prompt: String,
+    pub ai_max_tokens: u32,
+    /// Optional override for the `claude` executable, and an optional model alias for it.
+    pub ai_cli_path: String,
+    pub ai_cli_model: String,
+    pub ai_bind: Binding,
+    pub ai_toast_secs: u32,
+    pub ai_max_lines: u32,
+    pub ai_click_copies: bool,
+    pub ai_copy_answer: bool,
     pub toggle_bind: Binding,
     pub shoot_bind: Binding,
     pub floating_button: bool,
@@ -146,6 +169,18 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             button_style: ButtonStyle::Dark,
+            ai_enabled: false,
+            ai_backend: AiBackend::Api,
+            ai_model: "claude-haiku-5-5".into(),
+            ai_prompt: "Look at this screenshot. Answer any question shown in it, or otherwise explain what it shows. Be brief: at most 3 short sentences.".into(),
+            ai_max_tokens: 400,
+            ai_cli_path: String::new(),
+            ai_cli_model: String::new(),
+            ai_bind: Binding::key(0x7A), // F11
+            ai_toast_secs: 12,
+            ai_max_lines: 8,
+            ai_click_copies: true,
+            ai_copy_answer: false,
             toggle_bind: Binding::key(0x78), // F9
             shoot_bind: Binding::key(0x79),  // F10
             floating_button: true,

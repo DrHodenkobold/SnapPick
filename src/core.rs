@@ -3,13 +3,14 @@
 //! alive (the tray icon re-registers itself when the taskbar is recreated) and no dependency
 //! on the settings UI, which is a separate process.
 
+use crate::ai;
 use crate::capture::{self, WinInfo};
 use crate::config::{log, ButtonStyle, Config};
-use crate::input::{self, WM_SHOOT, WM_TOGGLE};
+use crate::input::{self, WM_ASK, WM_SHOOT, WM_TOGGLE};
 use crate::watchdog;
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -25,20 +26,26 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_RELOAD: u32 = WM_APP + 1;
 const WM_FEEDBACK: u32 = WM_APP + 4;
+const WM_ANSWER: u32 = WM_APP + 6;
 const WM_TRAY: u32 = WM_APP + 10;
 
 const ID_OPEN: usize = 1;
 const ID_TOGGLE: usize = 2;
 const ID_SHOOT: usize = 3;
 const ID_QUIT: usize = 4;
+const ID_ASK: usize = 5;
 
 const TIMER_HOUSEKEEPING: usize = 1;
 const TIMER_TOAST: usize = 3;
 const TIMER_FLASH: usize = 4;
+const TIMER_ANSWER: usize = 5;
 
 /// Core window handle, readable from any thread (the capture thread posts feedback to it).
 static CORE_HWND: AtomicIsize = AtomicIsize::new(0);
 static BTN_PX: AtomicI32 = AtomicI32::new(36);
+static DPI: AtomicU32 = AtomicU32::new(96);
+/// True while a request to Claude is in flight (one at a time).
+static ASKING: AtomicBool = AtomicBool::new(false);
 
 /// Button diameter in physical pixels (36 dip, scaled for the system DPI).
 fn btn_size() -> i32 {
@@ -49,8 +56,11 @@ struct Feedback {
     text: String,
     ok: bool,
     rect: Option<RECT>,
+    /// No sound, and the toast stays up until the answer replaces it ("Asking Claude...").
+    silent: bool,
 }
 static FEEDBACK: Mutex<Option<Feedback>> = Mutex::new(None);
+static ANSWER: Mutex<Option<(String, bool)>> = Mutex::new(None);
 
 #[derive(Default)]
 struct State {
@@ -59,6 +69,11 @@ struct State {
     button: HWND,
     toast: HWND,
     flash: HWND,
+    answer: HWND,
+    answer_font: HFONT,
+    answer_text: String,
+    /// Untruncated answer, used when the notification is clicked to copy it.
+    answer_full: String,
     toast_text: String,
     taskbar_created: u32,
     button_pos: Option<(i32, i32)>,
@@ -80,11 +95,13 @@ pub fn run(restarted: bool, background: bool) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        DPI.store(GetDpiForSystem(), Ordering::Relaxed);
         BTN_PX.store(36 * GetDpiForSystem() as i32 / 96, Ordering::Relaxed);
 
         register(hinst, w!("SnapPickCoreWnd"), Some(core_proc), None);
         register(hinst, w!("SnapPickButton"), Some(button_proc), Some(CreateSolidBrush(COLORREF(0x00_30_30_30))));
         register(hinst, w!("SnapPickToast"), Some(toast_proc), Some(CreateSolidBrush(COLORREF(0x00_26_22_20))));
+        register(hinst, w!("SnapPickAnswer"), Some(answer_proc), Some(CreateSolidBrush(COLORREF(0x00_26_22_20))));
         register(hinst, w!("SnapPickFlash"), Some(flash_proc), Some(CreateSolidBrush(COLORREF(0x00_FF_FF_FF))));
 
         // Plain top-level (never shown) so it receives the TaskbarCreated broadcast.
@@ -109,6 +126,14 @@ pub fn run(restarted: bool, background: bool) {
             0, 0, 10, 10, None, None, hinst, None,
         ).expect("flash window");
         let _ = SetLayeredWindowAttributes(flash, COLORREF(0), 110, LWA_ALPHA);
+        let answer = CreateWindowExW(
+            tool, w!("SnapPickAnswer"), w!("SnapPickAnswer"), WS_POPUP,
+            0, 0, 10, 10, None, None, hinst, None,
+        ).expect("answer window");
+        let font = CreateFontW(
+            -scale(15), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"),
+        );
 
         CORE_HWND.store(core.0 as isize, Ordering::Relaxed);
         let cfg = Config::load();
@@ -117,6 +142,8 @@ pub fn run(restarted: bool, background: bool) {
             s.button = button;
             s.toast = toast;
             s.flash = flash;
+            s.answer = answer;
+            s.answer_font = font;
             s.taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             s.cfg = cfg;
         });
@@ -154,6 +181,11 @@ unsafe fn register(hinst: HINSTANCE, name: PCWSTR, proc: WNDPROC, bg: Option<HBR
 
 // ---------------------------------------------------------------- config / lifecycle
 
+/// Scale a 96-dpi pixel value to the system DPI.
+fn scale(v: i32) -> i32 {
+    v * DPI.load(Ordering::Relaxed) as i32 / 96
+}
+
 fn reload_config() {
     let cfg = Config::load();
     with(|s| s.cfg = cfg);
@@ -162,10 +194,10 @@ fn reload_config() {
 
 fn apply_config() {
     let (cfg, core) = with(|s| (s.cfg.clone(), s.core));
-    input::set_bindings(&cfg.toggle_bind, &cfg.shoot_bind);
+    input::set_bindings(&cfg.toggle_bind, &cfg.shoot_bind, &cfg.ai_bind);
     if cfg.safe_mode {
         input::stop_hook();
-        input::register_hotkeys(core, &cfg.toggle_bind, &cfg.shoot_bind);
+        input::register_hotkeys(core, &cfg.toggle_bind, &cfg.shoot_bind, &cfg.ai_bind);
     } else {
         input::unregister_hotkeys(core);
         input::start_hook(core);
@@ -287,6 +319,7 @@ unsafe fn show_tray_menu(core: HWND) {
         &HSTRING::from(if visible { "Hide screenshot button" } else { "Show screenshot button" }),
     );
     let _ = AppendMenuW(menu, MF_STRING, ID_SHOOT, &HSTRING::from("Take screenshot now"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_ASK, &HSTRING::from("Screenshot + ask Claude"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, &HSTRING::from("Quit SnapPick"));
     let mut pt = POINT::default();
@@ -328,17 +361,24 @@ unsafe fn core_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 ID_OPEN => open_ui(),
                 ID_TOGGLE => toggle_button(),
                 ID_SHOOT => shoot(),
+                ID_ASK => ask(),
                 ID_QUIT => quit(),
                 _ => {}
             }
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if wp.0 == 1 { toggle_button() } else { shoot() }
+            match wp.0 {
+                1 => toggle_button(),
+                3 => ask(),
+                _ => shoot(),
+            }
             LRESULT(0)
         }
         WM_TOGGLE => { toggle_button(); LRESULT(0) }
         WM_SHOOT => { shoot(); LRESULT(0) }
+        WM_ASK => { ask(); LRESULT(0) }
+        WM_ANSWER => { show_answer(); LRESULT(0) }
         WM_RELOAD => { reload_config(); LRESULT(0) }
         WM_FEEDBACK => { show_feedback(); LRESULT(0) }
         WM_TIMER if wp.0 == TIMER_HOUSEKEEPING => { housekeeping(); LRESULT(0) }
@@ -475,6 +515,8 @@ unsafe fn button_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
                 with(|s| s.button_pos = Some((r.left, r.top)));
+            } else if windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0 {
+                ask(); // Ctrl+click = screenshot + ask Claude
             } else {
                 shoot();
             }
@@ -491,7 +533,11 @@ unsafe fn button_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 // ---------------------------------------------------------------- toast / flash
 
 fn post_feedback(text: &str, ok: bool, rect: Option<RECT>) {
-    *FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Feedback { text: text.into(), ok, rect });
+    post_feedback_ex(text, ok, rect, false);
+}
+
+fn post_feedback_ex(text: &str, ok: bool, rect: Option<RECT>, silent: bool) {
+    *FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Feedback { text: text.into(), ok, rect, silent });
     // Called from the capture thread too, so it must not touch the main thread's thread_local state.
     unsafe {
         let core = HWND(CORE_HWND.load(Ordering::Relaxed) as *mut _);
@@ -503,7 +549,7 @@ unsafe fn show_feedback() {
     let Some(fb) = FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let (cfg, toast, flash) = with(|s| (s.cfg.clone(), s.toast, s.flash));
 
-    if cfg.sound {
+    if cfg.sound && !fb.silent {
         let _ = MessageBeep(if fb.ok { MB_ICONASTERISK } else { MB_ICONHAND });
     }
     if cfg.flash && fb.ok {
@@ -519,7 +565,7 @@ unsafe fn show_feedback() {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         let _ = SetWindowPos(toast, HWND_TOPMOST, wa.right - 340 - 20, wa.bottom - 56 - 20, 340, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = InvalidateRect(toast, None, true);
-        SetTimer(toast, TIMER_TOAST, 2200, None);
+        SetTimer(toast, TIMER_TOAST, if fb.silent { 90_000 } else { 2200 }, None);
     }
 }
 
@@ -535,7 +581,7 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             let mut r = RECT { left: 16, top: 0, right: 324, bottom: 56 };
             let mut wide: Vec<u16> = text.encode_utf16().collect();
-            DrawTextW(dc, &mut wide, &mut r, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(dc, &mut wide, &mut r, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -590,14 +636,19 @@ fn resolve(t: &crate::config::Target) -> Result<WinInfo, String> {
     Ok(found.clone())
 }
 
-fn do_shoot(cfg: &Config) -> Result<(String, Option<RECT>), String> {
+/// Capture the selected window; shared by the plain screenshot and the ask-Claude pipeline.
+fn grab(cfg: &Config) -> Result<(image::RgbaImage, Option<RECT>), String> {
     let t = cfg.target.as_ref().ok_or("No window selected - open SnapPick and pick one")?;
     let win = resolve(t)?;
     if win.minimized {
         return Err(format!("\"{}\" is minimized - restore it first", win.title));
     }
     let rect = capture::frame_rect(win.hwnd);
-    let img = capture::capture(win.hwnd)?;
+    Ok((capture::capture(win.hwnd)?, rect))
+}
+
+fn do_shoot(cfg: &Config) -> Result<(String, Option<RECT>), String> {
+    let (img, rect) = grab(cfg)?;
 
     let mut last_err = String::new();
     let mut copied = false;
@@ -636,4 +687,175 @@ fn do_shoot(cfg: &Config) -> Result<(String, Option<RECT>), String> {
         };
     }
     Ok((msg, rect))
+}
+
+// ---------------------------------------------------------------- ask Claude
+
+fn ask() {
+    let cfg = with(|s| s.cfg.clone());
+    if !cfg.ai_enabled {
+        post_feedback("Ask Claude is off - turn it on in Settings", false, None);
+        return;
+    }
+    if ASKING.swap(true, Ordering::SeqCst) {
+        post_feedback("Still waiting for the previous answer", false, None);
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| do_ask(&cfg)))
+            .unwrap_or_else(|_| Err("Internal error while asking Claude".into()));
+        ASKING.store(false, Ordering::SeqCst);
+        match result {
+            Ok(text) => {
+                log(&format!("ask ok ({} chars)", text.chars().count()));
+                post_answer(text, true)
+            }
+            Err(e) => {
+                log(&format!("ask failed: {e}"));
+                post_answer(e, false)
+            }
+        }
+    });
+}
+
+fn do_ask(cfg: &Config) -> Result<String, String> {
+    let (img, rect) = grab(cfg)?;
+    post_feedback_ex("Asking Claude...", true, rect, true);
+    let text = ai::ask(cfg, &img)?;
+    if cfg.ai_copy_answer {
+        copy_text(&text);
+    }
+    Ok(text)
+}
+
+fn copy_text(text: &str) {
+    for _ in 0..6 {
+        if arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+}
+
+fn post_answer(text: String, ok: bool) {
+    *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, ok));
+    unsafe {
+        let core = HWND(CORE_HWND.load(Ordering::Relaxed) as *mut _);
+        let _ = PostMessageW(core, WM_ANSWER, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe fn show_answer() {
+    let Some((text, ok)) = ANSWER.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let (cfg, toast, answer, font) = with(|s| (s.cfg.clone(), s.toast, s.answer, s.answer_font));
+    let _ = KillTimer(toast, TIMER_TOAST);
+    let _ = ShowWindow(toast, SW_HIDE); // drop the "Asking Claude..." toast
+
+    if !ok {
+        // Errors reuse the small toast so they look like every other failure.
+        *FEEDBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Feedback { text, ok: false, rect: None, silent: false });
+        show_feedback();
+        return;
+    }
+    if cfg.sound {
+        let _ = MessageBeep(MB_ICONASTERISK);
+    }
+
+    let (width, pad) = (scale(440), scale(16));
+    let dc = GetDC(answer);
+    let old = SelectObject(dc, font);
+    let mut tm = TEXTMETRICW::default();
+    let _ = GetTextMetricsW(dc, &mut tm);
+    let mut calc = RECT { left: 0, top: 0, right: width - 2 * pad, bottom: 0 };
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(dc, &mut wide, &mut calc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(answer, dc);
+
+    let max_h = tm.tmHeight * cfg.ai_max_lines.clamp(2, 30) as i32;
+    let height = calc.bottom.min(max_h).max(tm.tmHeight) + 2 * pad;
+
+    // GDI won't put an ellipsis on a clipped multi-line block, so cut the text to fit ourselves.
+    let mut shown = text.clone();
+    if calc.bottom > max_h {
+        let chars: Vec<char> = text.chars().collect();
+        let (mut lo, mut hi) = (0usize, chars.len());
+        let dc = GetDC(answer);
+        let old = SelectObject(dc, font);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let cand: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+            let mut w: Vec<u16> = cand.encode_utf16().collect();
+            let mut r = RECT { left: 0, top: 0, right: width - 2 * pad, bottom: 0 };
+            DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            if r.bottom <= max_h { lo = mid } else { hi = mid - 1 }
+        }
+        SelectObject(dc, old);
+        ReleaseDC(answer, dc);
+        shown = chars[..lo].iter().collect::<String>().trim_end().to_string() + "…";
+    }
+    with(|s| {
+        s.answer_text = shown;
+        s.answer_full = text;
+    });
+
+    let mut wa = RECT::default();
+    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    SetWindowRgn(answer, CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(16), scale(16)), true);
+    let _ = SetWindowPos(answer, HWND_TOPMOST, wa.right - width - scale(20), wa.bottom - height - scale(20), width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let _ = InvalidateRect(answer, None, true);
+    SetTimer(answer, TIMER_ANSWER, cfg.ai_toast_secs.clamp(2, 120) * 1000, None);
+}
+
+unsafe extern "system" fn answer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(|| answer_proc_inner(hwnd, msg, wp, lp))) {
+        Ok(r) => r,
+        Err(_) => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn answer_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let (text, font) = with(|s| (s.answer_text.clone(), s.answer_font));
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let pad = scale(16);
+            let mut r = RECT { left: pad, top: pad, right: client.right - pad, bottom: client.bottom - pad };
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x00_FF_FF_FF));
+            let old = SelectObject(dc, font);
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            DrawTextW(dc, &mut wide, &mut r, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(dc, old);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (copy, text) = with(|s| (s.cfg.ai_click_copies, s.answer_full.clone()));
+            let _ = KillTimer(hwnd, TIMER_ANSWER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            if copy {
+                std::thread::spawn(move || {
+                    copy_text(&text);
+                    post_feedback("Answer copied to clipboard", true, None);
+                });
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let _ = KillTimer(hwnd, TIMER_ANSWER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ANSWER => {
+            let _ = KillTimer(hwnd, TIMER_ANSWER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
 }

@@ -11,6 +11,7 @@ A small Windows tool for taking a screenshot of **one app window** and putting i
 - **Feedback** you can switch off individually: sound, flash and a corner toast.
 - **Survivability**: the hotkeys and tray live in their own process, separate from the settings window, and an optional watchdog restarts SnapPick if it crashes. Quitting from the tray icon always closes everything.
 - **Anti-cheat safe mode**: skips the global input hook and uses standard Windows hotkey registration (keyboard only). This lowers the chance of conflicts with anti-cheat software but cannot remove it.
+- **Ask Claude** (optional, off by default): a third hotkey sends the screenshot to Claude with your own prompt and shows the answer in a corner notification (adjustable duration and length, click to copy, optional auto-copy). Backends: the Anthropic API with your own key, or the Claude Code CLI (`claude -p`, uses your Claude subscription, no key).
 - Start with Windows, light/dark/system theme.
 
 ## Install
@@ -31,7 +32,9 @@ The exe is `target/release/snappick.exe`.
 
 ## Privacy
 
-SnapPick has no networking code. Settings live in `%APPDATA%\SnapPick\config.json` and a small `log.txt` next to it. Screenshots go only to your clipboard, plus the folder you choose if saving is on.
+By default SnapPick makes no network connections. Settings live in `%APPDATA%\SnapPick\config.json` and a small `log.txt` next to it. Screenshots go only to your clipboard, plus the folder you choose if saving is on.
+
+The only exception is **Ask Claude**, and only if you switch it on and use its hotkey or button. Then the selected window's screenshot (downscaled, JPEG) and your prompt are sent to Anthropic's API, or handed to the `claude` CLI you installed. With the API backend your key is stored in Windows Credential Manager, not in `config.json`. With the CLI backend the screenshot is written to a temp file for the duration of the request and deleted afterwards. Normal screenshots never leave your PC.
 
 ## Known limits
 
