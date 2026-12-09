@@ -356,7 +356,14 @@ impl App {
                             changed |= edited || picked;
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Model alias (optional):");
+                            ui.label("Model:");
+                            let shown = if self.cfg.ai_cli_model.trim().is_empty() { "Default (Claude Code's setting)".to_string() } else { self.cfg.ai_cli_model.clone() };
+                            egui::ComboBox::from_id_salt("cli_model").selected_text(shown).show_ui(ui, |ui| {
+                                for (value, label) in [("", "Default (Claude Code's setting)"), ("haiku", "haiku - fastest"), ("sonnet", "sonnet - balanced"), ("opus", "opus - most capable")] {
+                                    changed |= ui.selectable_value(&mut self.cfg.ai_cli_model, value.to_string(), label).changed();
+                                }
+                            });
+                            ui.label("or type one:");
                             changed |= ui.text_edit_singleline(&mut self.cfg.ai_cli_model).lost_focus();
                         });
                     }

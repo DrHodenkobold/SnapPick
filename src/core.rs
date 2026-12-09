@@ -41,6 +41,7 @@ const TIMER_HOUSEKEEPING: usize = 1;
 const TIMER_TOAST: usize = 3;
 const TIMER_FLASH: usize = 4;
 const TIMER_ANSWER: usize = 5;
+const TIMER_RAISE: usize = 6;
 
 /// Core window handle, readable from any thread (the capture thread posts feedback to it).
 static CORE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -392,11 +393,44 @@ unsafe fn core_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_RELOAD => { reload_config(); LRESULT(0) }
         WM_FEEDBACK => { show_feedback(); LRESULT(0) }
         WM_TIMER if wp.0 == TIMER_HOUSEKEEPING => { housekeeping(); LRESULT(0) }
+        WM_TIMER if wp.0 == TIMER_RAISE => { raise_overlays(); LRESULT(0) }
         WM_ENDSESSION => {
             if wp.0 != 0 { ExitProcess(0) }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The taskbar, docks and other topmost bars re-raise themselves whenever they are clicked or hover,
+/// which pushes our overlays underneath them. Within the topmost band the most recently raised
+/// window wins, so while anything of ours is visible we keep re-raising it a few times a second.
+fn start_raise() {
+    unsafe {
+        let core = with(|s| s.core);
+        SetTimer(core, TIMER_RAISE, 60, None);
+    }
+}
+
+unsafe fn is_topmost(w: HWND) -> bool {
+    GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+}
+
+unsafe fn raise_overlays() {
+    let (core, wins) = with(|s| (s.core, [s.button, s.flash, s.toast, s.answer_txt, s.answer]));
+    let mut any = false;
+    for w in wins {
+        if IsWindowVisible(w).as_bool() {
+            any = true;
+            // Already on top (or only our own overlays above it)? Then there's nothing to fix.
+            let above = GetWindow(w, GW_HWNDPREV).ok().filter(|h| !h.is_invalid());
+            if above.map_or(false, |h| !wins.contains(&h)) || above.is_none() && !is_topmost(w) {
+                let _ = SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        }
+    }
+    if !any {
+        let _ = KillTimer(core, TIMER_RAISE);
     }
 }
 
@@ -438,6 +472,7 @@ fn toggle_button() {
             });
             with(|s| s.button_pos = Some((x, y)));
             let _ = SetWindowPos(button, HWND_TOPMOST, x, y, btn_size(), btn_size(), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            start_raise();
         }
     }
 }
@@ -566,6 +601,7 @@ unsafe fn show_feedback() {
         if let Some(r) = fb.rect {
             let _ = SetWindowPos(flash, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             SetTimer(flash, TIMER_FLASH, 110, None);
+            start_raise();
         }
     }
     // Errors always get a toast; a silent failure would be worse than ignoring the toggle.
@@ -576,6 +612,7 @@ unsafe fn show_feedback() {
         let _ = SetWindowPos(toast, HWND_TOPMOST, wa.right - 340 - 20, wa.bottom - 56 - 20, 340, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = InvalidateRect(toast, None, true);
         SetTimer(toast, TIMER_TOAST, if fb.silent { 90_000 } else { 2200 }, None);
+        start_raise();
     }
 }
 
@@ -907,6 +944,7 @@ unsafe fn present(text: String, keep: bool) {
         let _ = SetWindowPos(host, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = InvalidateRect(host, None, true);
     }
+    start_raise();
     let _ = KillTimer(host, TIMER_ANSWER);
     if !keep {
         SetTimer(host, TIMER_ANSWER, cfg.ai_toast_secs.clamp(2, 120) * 1000, None);
