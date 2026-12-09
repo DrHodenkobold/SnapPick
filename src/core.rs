@@ -6,6 +6,7 @@
 use crate::ai;
 use crate::capture::{self, WinInfo};
 use crate::config::{log, ButtonStyle, Config};
+use crate::markdown::{self, Cmd, Measure, RectKind};
 use crate::input::{self, WM_ANSWER_TOGGLE, WM_ASK, WM_SHOOT, WM_TOGGLE};
 use crate::watchdog;
 use std::cell::RefCell;
@@ -73,8 +74,8 @@ struct State {
     answer: HWND,
     /// Layered twin of `answer` used for the text-only (no background) look.
     answer_txt: HWND,
-    answer_font: HFONT,
-    answer_text: String,
+    answer_fonts: Vec<HFONT>,
+    answer_cmds: Vec<Cmd>,
     /// Untruncated answer, used when the notification is clicked to copy it.
     answer_full: String,
     toast_text: String,
@@ -138,10 +139,6 @@ pub fn run(restarted: bool, background: bool) {
             tool | WS_EX_LAYERED, w!("SnapPickAnswerText"), w!("SnapPickAnswerText"), WS_POPUP,
             0, 0, 10, 10, None, None, hinst, None,
         ).expect("answer text window");
-        let font = CreateFontW(
-            -scale(15), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"),
-        );
 
         CORE_HWND.store(core.0 as isize, Ordering::Relaxed);
         let cfg = Config::load();
@@ -152,7 +149,6 @@ pub fn run(restarted: bool, background: bool) {
             s.flash = flash;
             s.answer = answer;
             s.answer_txt = answer_txt;
-            s.answer_font = font;
             s.taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             s.cfg = cfg;
         });
@@ -808,11 +804,63 @@ unsafe fn show_answer() {
     present(text, cfg.ai_keep_answer);
 }
 
-unsafe fn text_height(dc: HDC, text: &str, width: i32) -> i32 {
-    let mut w: Vec<u16> = text.encode_utf16().collect();
-    let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
-    DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    r.bottom
+/// Measures text with the answer fonts selected into a DC.
+struct GdiMeasure {
+    dc: HDC,
+    fonts: Vec<HFONT>,
+    heights: Vec<i32>,
+}
+
+impl GdiMeasure {
+    unsafe fn new(dc: HDC, fonts: &[HFONT]) -> Self {
+        let heights = fonts
+            .iter()
+            .map(|f| {
+                let old = SelectObject(dc, *f);
+                let mut tm = TEXTMETRICW::default();
+                let _ = GetTextMetricsW(dc, &mut tm);
+                SelectObject(dc, old);
+                tm.tmHeight
+            })
+            .collect();
+        GdiMeasure { dc, fonts: fonts.to_vec(), heights }
+    }
+}
+
+impl Measure for GdiMeasure {
+    fn width(&mut self, font: usize, s: &[u16]) -> i32 {
+        unsafe {
+            let old = SelectObject(self.dc, self.fonts[font]);
+            let mut size = SIZE::default();
+            let _ = GetTextExtentPoint32W(self.dc, s, &mut size);
+            SelectObject(self.dc, old);
+            size.cx
+        }
+    }
+    fn height(&mut self, font: usize) -> i32 {
+        self.heights[font]
+    }
+}
+
+/// Body, bold, italic, bold-italic, code, then three heading sizes (kept close to body size).
+unsafe fn make_fonts(size: i32, quality: u32) -> Vec<HFONT> {
+    let mk = |face: PCWSTR, h: i32, weight: i32, italic: bool| {
+        CreateFontW(
+            -h, 0, 0, 0, weight, italic as u32, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32, quality, 0, face,
+        )
+    };
+    let ui = w!("Segoe UI");
+    vec![
+        mk(ui, size, 400, false),
+        mk(ui, size, 700, false),
+        mk(ui, size, 400, true),
+        mk(ui, size, 700, true),
+        mk(w!("Consolas"), size * 92 / 100, 400, false),
+        mk(ui, size * 118 / 100, 700, false),
+        mk(ui, size * 110 / 100, 700, false),
+        mk(ui, size * 104 / 100, 700, false),
+    ]
 }
 
 /// Lay out and show an answer, replacing whatever is currently on screen. With `keep` there is no
@@ -822,47 +870,26 @@ unsafe fn present(text: String, keep: bool) {
     let text_only = cfg.ai_text_only;
     let (host, other) = if text_only { (answer_txt, answer) } else { (answer, answer_txt) };
 
-    // Fresh font so size/quality changes in settings apply to the next answer.
+    // Fresh fonts so size/quality changes in settings apply to the next answer.
     // Text-only is rendered into an alpha bitmap, so it needs grayscale (not ClearType) smoothing.
     let quality = if text_only { ANTIALIASED_QUALITY.0 } else { CLEARTYPE_QUALITY.0 } as u32;
-    let font = CreateFontW(
-        -scale(cfg.ai_font_size.clamp(8, 60) as i32), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32,
-        OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, quality, 0, w!("Segoe UI"),
-    );
-    with(|s| {
-        if !s.answer_font.is_invalid() {
-            let _ = DeleteObject(s.answer_font);
-        }
-        s.answer_font = font;
-    });
+    let fonts = make_fonts(scale(cfg.ai_font_size.clamp(8, 60) as i32), quality);
 
     let (width, pad) = (scale(440), if text_only { scale(6) } else { scale(16) });
     let dc = GetDC(host);
-    let old = SelectObject(dc, font);
-    let mut tm = TEXTMETRICW::default();
-    let _ = GetTextMetricsW(dc, &mut tm);
-    let inner_w = width - 2 * pad;
-    let full_h = text_height(dc, &text, inner_w);
-    let max_h = tm.tmHeight * cfg.ai_max_lines.clamp(2, 30) as i32;
-    let height = full_h.min(max_h).max(tm.tmHeight) + 2 * pad;
-
-    // GDI won't put an ellipsis on a clipped multi-line block, so cut the text to fit ourselves.
-    let mut shown = text.clone();
-    if full_h > max_h {
-        let chars: Vec<char> = text.chars().collect();
-        let (mut lo, mut hi) = (0usize, chars.len());
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2;
-            let cand = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
-            if text_height(dc, &cand, inner_w) <= max_h { lo = mid } else { hi = mid - 1 }
-        }
-        shown = chars[..lo].iter().collect::<String>().trim_end().to_string() + "…";
-    }
-    SelectObject(dc, old);
+    let mut gm = GdiMeasure::new(dc, &fonts);
+    let base_h = gm.height(markdown::F_REG);
+    let max_h = base_h * cfg.ai_max_lines.clamp(2, 30) as i32;
+    let lay = markdown::layout(&text, cfg.ai_markdown, width - 2 * pad, max_h, &mut gm, DPI.load(Ordering::Relaxed) as i32 * 100 / 96);
     ReleaseDC(host, dc);
+    let height = lay.height.max(base_h) + 2 * pad;
 
     with(|s| {
-        s.answer_text = shown.clone();
+        for f in s.answer_fonts.drain(..) {
+            let _ = DeleteObject(f);
+        }
+        s.answer_fonts = fonts.clone();
+        s.answer_cmds = lay.cmds.clone();
         s.answer_full = text;
     });
 
@@ -874,7 +901,7 @@ unsafe fn present(text: String, keep: bool) {
 
     if text_only {
         let _ = SetWindowPos(host, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        render_text_only(host, &shown, (x, y), (width, height), pad, font, cfg.ai_fg, cfg.ai_text_shadow);
+        render_text_only(host, &lay.cmds, &fonts, (x, y), (width, height), pad, cfg.ai_fg, cfg.ai_text_shadow);
     } else {
         SetWindowRgn(host, CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(16), scale(16)), true);
         let _ = SetWindowPos(host, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -886,10 +913,43 @@ unsafe fn present(text: String, keep: bool) {
     }
 }
 
+fn mix(a: [u8; 3], b: [u8; 3], t_a: u32) -> [u8; 3] {
+    let m = |x: u8, y: u8| ((x as u32 * t_a + y as u32 * (100 - t_a)) / 100) as u8;
+    [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+}
+
+/// Draw laid-out Markdown at (ox, oy). In text-only mode everything is drawn white (it becomes the
+/// alpha mask) and the code-block background is skipped.
+unsafe fn draw_cmds(dc: HDC, cmds: &[Cmd], fonts: &[HFONT], ox: i32, oy: i32, cfg: &Config, text_only: bool) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, if text_only { COLORREF(0x00FF_FFFF) } else { rgb(cfg.ai_fg) });
+    for c in cmds {
+        match c {
+            Cmd::Text { x, y, s, font } => {
+                let old = SelectObject(dc, fonts[*font]);
+                let _ = TextOutW(dc, ox + x, oy + y, s);
+                SelectObject(dc, old);
+            }
+            Cmd::Rect { x, y, w, h, kind } => {
+                let col = match (kind, text_only) {
+                    (RectKind::Code, true) => continue,
+                    (_, true) => COLORREF(0x00FF_FFFF),
+                    (RectKind::Code, false) => rgb(mix(cfg.ai_bg, [255, 255, 255], 90)),
+                    (_, false) => rgb(mix(cfg.ai_fg, cfg.ai_bg, 45)),
+                };
+                let brush = CreateSolidBrush(col);
+                let r = RECT { left: ox + x, top: oy + y, right: ox + x + w, bottom: oy + y + h };
+                FillRect(dc, &r, brush);
+                let _ = DeleteObject(brush);
+            }
+        }
+    }
+}
+
 /// Paint text with no background: draw white-on-black into a 32-bit bitmap, then turn the
 /// coverage into per-pixel alpha so the desktop shows through everywhere except the glyphs.
 unsafe fn render_text_only(
-    hwnd: HWND, text: &str, pos: (i32, i32), size: (i32, i32), pad: i32, font: HFONT, fg: [u8; 3], shadow: bool,
+    hwnd: HWND, cmds: &[Cmd], fonts: &[HFONT], pos: (i32, i32), size: (i32, i32), pad: i32, fg: [u8; 3], shadow: bool,
 ) {
     let (w, h) = size;
     let screen = GetDC(None);
@@ -913,12 +973,8 @@ unsafe fn render_text_only(
         return;
     };
     let old_bmp = SelectObject(mem, bmp);
-    let old_font = SelectObject(mem, font);
-    SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, COLORREF(0x00FF_FFFF));
-    let mut r = RECT { left: pad, top: pad, right: w - pad, bottom: h - pad };
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    DrawTextW(mem, &mut wide, &mut r, DT_WORDBREAK | DT_NOPREFIX);
+    let cfg = Config { ai_fg: fg, ..with(|s| s.cfg.clone()) };
+    draw_cmds(mem, cmds, fonts, pad, pad, &cfg, true);
 
     let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
     let cover: Vec<u32> = px.iter().map(|p| p & 0xFF).collect(); // white text => any channel is coverage
@@ -940,7 +996,6 @@ unsafe fn render_text_only(
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     let _ = UpdateLayeredWindow(hwnd, screen, Some(&dst), Some(&sz), mem, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
 
-    SelectObject(mem, old_font);
     SelectObject(mem, old_bmp);
     let _ = DeleteObject(bmp);
     let _ = DeleteDC(mem);
@@ -962,20 +1017,14 @@ unsafe fn answer_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             // Only the boxed look paints here; the text-only window is updated via UpdateLayeredWindow.
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            let (text, font, cfg) = with(|s| (s.answer_text.clone(), s.answer_font, s.cfg.clone()));
+            let (cmds, fonts, cfg) = with(|s| (s.answer_cmds.clone(), s.answer_fonts.clone(), s.cfg.clone()));
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             let bg = CreateSolidBrush(rgb(cfg.ai_bg));
             FillRect(dc, &client, bg);
             let _ = DeleteObject(bg);
             let pad = scale(16);
-            let mut r = RECT { left: pad, top: pad, right: client.right - pad, bottom: client.bottom - pad };
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, rgb(cfg.ai_fg));
-            let old = SelectObject(dc, font);
-            let mut wide: Vec<u16> = text.encode_utf16().collect();
-            DrawTextW(dc, &mut wide, &mut r, DT_WORDBREAK | DT_NOPREFIX);
-            SelectObject(dc, old);
+            draw_cmds(dc, &cmds, &fonts, pad, pad, &cfg, false);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }

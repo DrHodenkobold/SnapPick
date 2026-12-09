@@ -157,6 +157,8 @@ pub struct Config {
     pub ai_fg: [u8; 3],
     pub ai_bg: [u8; 3],
     pub ai_font_size: u32,
+    /// Render Markdown in answers (and tell Claude it may use it).
+    pub ai_markdown: bool,
     pub toggle_bind: Binding,
     pub shoot_bind: Binding,
     pub floating_button: bool,
@@ -196,7 +198,8 @@ impl Default for Config {
             ai_text_shadow: true,
             ai_fg: [255, 255, 255],
             ai_bg: [32, 34, 38],
-            ai_font_size: 15,
+            ai_font_size: 14,
+            ai_markdown: true,
             toggle_bind: Binding::key(0x78), // F9
             shoot_bind: Binding::key(0x79),  // F10
             floating_button: true,

@@ -5,6 +5,7 @@ mod capture;
 mod config;
 mod core;
 mod input;
+mod markdown;
 mod secret;
 mod ui;
 mod watchdog;

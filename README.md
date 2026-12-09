@@ -11,7 +11,7 @@ A small Windows tool for taking a screenshot of **one app window** and putting i
 - **Feedback** you can switch off individually: sound, flash and a corner toast.
 - **Survivability**: the hotkeys and tray live in their own process, separate from the settings window, and an optional watchdog restarts SnapPick if it crashes. Quitting from the tray icon always closes everything.
 - **Anti-cheat safe mode**: skips the global input hook and uses standard Windows hotkey registration (keyboard only). This lowers the chance of conflicts with anti-cheat software but cannot remove it.
-- **Ask Claude** (optional, off by default): a third hotkey sends the screenshot to Claude with your own prompt and shows the answer in a corner notification (adjustable duration, length, size and colours; click to copy; optional auto-copy). It can be kept on screen until you hide it with its own hotkey, and has a text-only look with no background box. Backends: the Anthropic API with your own key, or the Claude Code CLI (`claude -p`, uses your Claude subscription, no key).
+- **Ask Claude** (optional, off by default): a third hotkey sends the screenshot to Claude with your own prompt and shows the answer in a corner notification (adjustable duration, length, size and colours; click to copy; optional auto-copy). It can be kept on screen until you hide it with its own hotkey, and has a text-only look with no background box. Answers can use compact Markdown (headings, bold/italic, lists, quotes, inline code, code blocks, tables as monospace text), and Claude is told it may. Backends: the Anthropic API with your own key, or the Claude Code CLI (`claude -p`, uses your Claude subscription, no key).
 - Start with Windows, light/dark/system theme.
 
 ## Install

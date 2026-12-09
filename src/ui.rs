@@ -379,6 +379,7 @@ impl App {
                 ui.label(RichText::new("With 'keep' on, a new answer replaces the old one; this hotkey hides it and brings the last one back.").weak());
                 ui.label(RichText::new("Look").strong());
                 changed |= ui.checkbox(&mut self.cfg.ai_text_only, "Text only (no background box)").changed();
+                changed |= ui.checkbox(&mut self.cfg.ai_markdown, "Render Markdown (bold, lists, headings, code) and let Claude use it").changed();
                 ui.horizontal(|ui| {
                     ui.label("Text colour:");
                     changed |= ui.color_edit_button_srgb(&mut self.cfg.ai_fg).changed();

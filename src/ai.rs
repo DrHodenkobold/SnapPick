@@ -20,6 +20,18 @@ pub fn ask(cfg: &Config, img: &RgbaImage) -> Result<String, String> {
     }
 }
 
+/// The user's prompt, plus a nudge that Markdown is rendered (compactly) when that setting is on.
+fn full_prompt(cfg: &Config) -> String {
+    if cfg.ai_markdown {
+        format!(
+            "{} You may format with Markdown (bold, italics, short headings, bullet lists, `inline code`, code blocks); it is rendered in a small notification, so keep it compact.",
+            cfg.ai_prompt
+        )
+    } else {
+        cfg.ai_prompt.clone()
+    }
+}
+
 fn encode_jpeg(img: &RgbaImage) -> Result<Vec<u8>, String> {
     let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
     let (w, h) = rgb.dimensions();
@@ -47,7 +59,7 @@ fn ask_api(cfg: &Config, jpeg: &[u8]) -> Result<String, String> {
                 { "type": "image", "source": {
                     "type": "base64", "media_type": "image/jpeg",
                     "data": base64::engine::general_purpose::STANDARD.encode(jpeg) } },
-                { "type": "text", "text": cfg.ai_prompt }
+                { "type": "text", "text": full_prompt(cfg) }
             ]
         }]
     });
@@ -157,7 +169,7 @@ fn run_cli(cfg: &Config, dir: &std::path::Path, image: &std::path::Path) -> Resu
     // No newlines: a .cmd shim (npm install) can't safely receive them as arguments.
     let prompt = format!(
         "{} The screenshot is the image file {} - read that file first, then answer.",
-        cfg.ai_prompt.replace(['\r', '\n'], " "),
+        full_prompt(cfg).replace(['\r', '\n'], " "),
         image.display()
     );
     let exe = find_claude(&cfg.ai_cli_path).ok_or_else(|| {
