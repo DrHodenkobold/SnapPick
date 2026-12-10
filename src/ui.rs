@@ -242,27 +242,45 @@ impl App {
         let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
         if down(0x1B) {
             self.listening = None;
+            ctx.data_mut(|d| d.remove::<i32>(egui::Id::new("listen_modifier")));
             return;
         }
         let (ctrl, shift, alt, win) = (down(0x11), down(0x10), down(0x12), down(0x5B) || down(0x5C));
         let has_mod = ctrl || shift || alt || win;
+        let mod_id = egui::Id::new("listen_modifier");
+        let is_mod = |vk: i32| matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+        let finish = |this: &mut Self, b: Binding| {
+            let target = bind_mut(&mut this.cfg, slot);
+            let keep_swallow = target.swallow;
+            *target = Binding { swallow: keep_swallow, ..b };
+            this.listening = None;
+            ctx.data_mut(|d| d.remove::<i32>(mod_id));
+            this.commit();
+        };
         for vk in 1..=254i32 {
-            // Modifiers can't be the primary key; Left/Right click only count with a modifier
-            // (the Listen click itself is a left click).
-            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0x03 | 0x07 | 0x0A | 0x0B | 0xE5) {
+            // Left/Right click only count with a modifier (the Listen click itself is a left click).
+            // Generic modifier codes and reserved/IME codes are never recorded.
+            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x03 | 0x07 | 0x0A | 0x0B | 0xE5) {
                 continue;
             }
             if (vk == 1 || vk == 2) && !has_mod {
                 continue;
             }
-            if down(vk) {
-                let b = Binding { vk: vk as u32, ctrl, shift, alt, win, swallow: false };
-                let target = bind_mut(&mut self.cfg, slot);
-                let keep_swallow = target.swallow;
-                *target = Binding { swallow: keep_swallow, ..b };
-                self.listening = None;
-                self.commit();
-                return;
+            if !down(vk) {
+                continue;
+            }
+            if is_mod(vk) {
+                // Might be the start of Shift+X: remember it, decide when everything is released.
+                ctx.data_mut(|d| d.insert_temp(mod_id, vk));
+                continue;
+            }
+            finish(self, Binding { vk: vk as u32, ctrl, shift, alt, win, swallow: false });
+            return;
+        }
+        // Only modifiers were pressed and now released => bind that modifier key on its own.
+        if !has_mod {
+            if let Some(vk) = ctx.data(|d| d.get_temp::<i32>(mod_id)) {
+                finish(self, Binding { vk: vk as u32, ctrl: false, shift: false, alt: false, win: false, swallow: false });
             }
         }
     }

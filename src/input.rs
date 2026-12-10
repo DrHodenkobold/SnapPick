@@ -59,7 +59,15 @@ fn handle(vk: u32, down: bool) -> bool {
         }
         return false;
     }
-    let mods = mods_now();
+    let mut mods = mods_now();
+    // A modifier bound as the main key must not count as its own modifier.
+    mods &= !match vk {
+        0x10 | 0xA0 | 0xA1 => 1 << 9,
+        0x11 | 0xA2 | 0xA3 => 1 << 8,
+        0x12 | 0xA4 | 0xA5 => 1 << 10,
+        0x5B | 0x5C => 1 << 11,
+        _ => 0,
+    };
     for (i, b) in BINDS.iter().enumerate() {
         let p = b.load(Relaxed);
         if p & (1 << 13) == 0 || p & 0xFF != vk as u64 || p & 0xF00 != mods {
@@ -164,7 +172,8 @@ pub fn register_hotkeys(core: HWND, binds: &[Binding; 4]) {
             let _ = UnregisterHotKey(core, id);
         }
         for (id, b) in (1..).zip(binds.iter()) {
-            if !b.is_bound() || b.vk <= 6 {
+            // RegisterHotKey can't do mouse buttons or a bare modifier key.
+            if !b.is_bound() || b.vk <= 6 || matches!(b.vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
                 continue;
             }
             let mut m = MOD_NOREPEAT;
