@@ -302,6 +302,13 @@ impl App {
             ui.label(RichText::new("Each screenshot takes whichever window has focus right then and makes it the selected one. The picker is then only needed to pick a window by hand when this is off.").weak());
             ui.add_space(10.0);
 
+            ui.heading("Notification position");
+            ui.horizontal(|ui| {
+                ui.label("Raise toast and answer from the bottom edge by");
+                changed |= ui.add(egui::DragValue::new(&mut self.cfg.overlay_lift).range(0..=1500).suffix(" px")).changed();
+            });
+            ui.add_space(10.0);
+
             ui.heading("Screenshot button");
             changed |= ui.checkbox(&mut self.cfg.floating_button, "Floating button on screen (drag to move, right-click to hide)").changed();
             changed |= ui.checkbox(&mut self.cfg.picker_button, "Button inside this window").changed();

@@ -626,7 +626,7 @@ unsafe fn show_feedback() {
         with(|s| s.toast_text = fb.text.clone());
         let mut wa = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-        let _ = SetWindowPos(toast, HWND_TOPMOST, wa.right - 340 - 20, wa.bottom - 56 - 20, 340, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(toast, HWND_TOPMOST, wa.right - 340 - 20, wa.bottom - 56 - 20 - scale(with(|s| s.cfg.overlay_lift.min(2000) as i32)), 340, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = InvalidateRect(toast, None, true);
         SetTimer(toast, TIMER_TOAST, if fb.silent { 90_000 } else { 2200 }, None);
         start_raise();
@@ -984,7 +984,7 @@ unsafe fn present(text: String, keep: bool) {
     let _ = ShowWindow(other, SW_HIDE);
     let mut wa = RECT::default();
     let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    let (x, y) = (wa.right - width - scale(20), wa.bottom - height - scale(20));
+    let (x, y) = (wa.right - width - scale(20), wa.bottom - height - scale(20) - scale(cfg.overlay_lift.min(2000) as i32));
 
     if text_only {
         let _ = SetWindowPos(host, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);

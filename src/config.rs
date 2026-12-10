@@ -167,6 +167,8 @@ pub struct Config {
     pub ai_font_size: u32,
     /// Render Markdown in answers (and tell Claude it may use it).
     pub ai_markdown: bool,
+    /// Extra pixels to lift the toast and answer window above the bottom edge of the screen.
+    pub overlay_lift: u32,
     pub toggle_bind: Binding,
     pub shoot_bind: Binding,
     /// Capture whichever window is active when the screenshot is taken, and make it the selected one.
@@ -210,6 +212,7 @@ impl Default for Config {
             ai_bg: [32, 34, 38],
             ai_font_size: 14,
             ai_markdown: true,
+            overlay_lift: 0,
             toggle_bind: Binding::key(0x78), // F9
             shoot_bind: Binding::key(0x79),  // F10
             follow_active: false,
