@@ -46,6 +46,24 @@ fn mods_now() -> u64 {
         | ((down(VK_LWIN) || down(VK_RWIN)) as u64) << 11
 }
 
+fn send_mask_key() {
+    unsafe {
+        let mk = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8), // unassigned
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        SendInput(&[mk(false), mk(true)], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// Returns true when the event must be swallowed.
 fn handle(vk: u32, down: bool) -> bool {
     if vk > 255 {
@@ -83,6 +101,12 @@ fn handle(vk: u32, down: bool) -> bool {
         }
         if p & (1 << 12) != 0 {
             bit_set(&SWALLOWED, vk, true);
+            // Alt/Win pressed and released with nothing "typed" in between opens the app's menu
+            // (browsers, Office, Start menu). Our swallowed key doesn't count, so inject a
+            // harmless unassigned key to mark the modifier as used. Injected events are ignored by our hook.
+            if p & ((1 << 10) | (1 << 11)) != 0 {
+                send_mask_key();
+            }
             return true;
         }
         return false;
