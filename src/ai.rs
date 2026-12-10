@@ -53,6 +53,7 @@ fn ask_api(cfg: &Config, jpeg: &[u8]) -> Result<String, String> {
     let body = serde_json::json!({
         "model": cfg.ai_model,
         "max_tokens": cfg.ai_max_tokens,
+        "system": SYSTEM_PROMPT,
         "messages": [{
             "role": "user",
             "content": [
@@ -151,6 +152,8 @@ pub fn find_claude(custom: &str) -> Option<std::path::PathBuf> {
     best.map(|(_, p)| p)
 }
 
+const SYSTEM_PROMPT: &str = "You are a screenshot assistant. Each request is independent: there is no earlier conversation. The user gives you one screenshot and an instruction. Follow the instruction exactly and reply with only the answer, as briefly as it allows. Never ask follow-up questions, never refuse for lack of context, and never explain what you are doing.";
+
 fn ask_cli(cfg: &Config, jpeg: &[u8]) -> Result<String, String> {
     let dir = std::env::temp_dir().join("SnapPick");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -182,13 +185,17 @@ fn run_cli(cfg: &Config, dir: &std::path::Path, image: &std::path::Path) -> Resu
     let mut cmd = Command::new(&exe);
     cmd.current_dir(dir)
         .args(["-p", &prompt, "--allowedTools", "Read", "--output-format", "text"])
+        // Every question is a fresh, stateless one-shot: no saved session, and Claude Code's long
+        // agentic system prompt is replaced by a tiny one so answers stay short and on task.
+        .args(["--no-session-persistence", "--disable-slash-commands", "--max-turns", "4"])
+        .args(["--system-prompt", SYSTEM_PROMPT])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    if !cfg.ai_cli_model.trim().is_empty() {
-        cmd.args(["--model", cfg.ai_cli_model.trim()]);
-    }
+    // Haiku unless the user picked something else (don't inherit Claude Code's own default).
+    let model = if cfg.ai_cli_model.trim().is_empty() { "haiku" } else { cfg.ai_cli_model.trim() };
+    cmd.args(["--model", model]);
     let mut child = cmd.spawn().map_err(|e| format!("Could not start claude: {e}"))?;
 
     let mut out = child.stdout.take().unwrap();
